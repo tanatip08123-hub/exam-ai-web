@@ -4,3 +4,4 @@ requests
 pydantic
 fpdf2
 pymupdf
+supabase

@@ -4,7 +4,6 @@ import io
 import json
 import os
 import re
-import sqlite3
 import tempfile
 import threading
 import time
@@ -15,6 +14,7 @@ from fpdf import FPDF
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+from supabase import Client, create_client
 
 # --- ตั้งค่าหน้าเว็บ ---
 st.set_page_config(page_title="AI Study & Exam Assistant", page_icon="🎓", layout="wide")
@@ -64,38 +64,12 @@ if st.session_state["username"] is None:
 CURRENT_USER = st.session_state["username"]
 IS_ADMIN = (st.session_state["role"] == "admin")
 
-# --- จัดการฐานข้อมูล SQLite ---
-DB_FILE = "exam_solutions_v3.db"
-
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS questions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            owner_username TEXT,
-            file_hash TEXT,
-            file_name TEXT,
-            chapter TEXT,
-            question_number TEXT,
-            question_text TEXT,
-            solution_steps TEXT,
-            final_answer TEXT
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS token_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            log_date TEXT,
-            username TEXT,
-            model_name TEXT,
-            input_tokens INTEGER,
-            output_tokens INTEGER,
-            total_tokens INTEGER
-        )
-    """)
-    conn.commit()
-    conn.close()
+# --- เชื่อมต่อฐานข้อมูล Supabase (ถาวร ไม่หายเมื่อเว็บ Sleep) ---
+@st.cache_resource
+def get_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
 
 def log_token_usage(username: str, model_name: str, usage_meta):
     if not usage_meta:
@@ -104,72 +78,73 @@ def log_token_usage(username: str, model_name: str, usage_meta):
     out_tok = (getattr(usage_meta, "candidates_token_count", 0) or 0) + (getattr(usage_meta, "thoughts_token_count", 0) or 0)
     tot_tok = getattr(usage_meta, "total_token_count", 0) or (in_tok + out_tok)
     today_str = datetime.date.today().isoformat()
-
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("""
-        INSERT INTO token_logs (log_date, username, model_name, input_tokens, output_tokens, total_tokens)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (today_str, username, model_name, in_tok, out_tok, tot_tok))
-    conn.commit()
-    conn.close()
+    try:
+        sb = get_supabase()
+        sb.table("token_logs").insert({
+            "log_date": today_str,
+            "username": username,
+            "model_name": model_name,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok
+        }).execute()
+    except Exception:
+        pass
 
 def get_today_token_stats(username: str):
     today_str = datetime.date.today().isoformat()
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT COALESCE(SUM(total_tokens), 0), COUNT(*) FROM token_logs WHERE log_date = ?", (today_str,))
-    global_tokens, global_reqs = c.fetchone()
-
-    c.execute("SELECT COALESCE(SUM(total_tokens), 0), COUNT(*) FROM token_logs WHERE log_date = ? AND username = ?", (today_str, username))
-    user_tokens, user_reqs = c.fetchone()
-    conn.close()
-    return global_tokens, global_reqs, user_tokens, user_reqs
+    try:
+        sb = get_supabase()
+        res = sb.table("token_logs").select("username, total_tokens").eq("log_date", today_str).execute()
+        rows = res.data or []
+        global_tokens = sum(r["total_tokens"] for r in rows)
+        global_reqs = len(rows)
+        user_rows = [r for r in rows if r["username"] == username]
+        user_tokens = sum(r["total_tokens"] for r in user_rows)
+        user_reqs = len(user_rows)
+        return global_tokens, global_reqs, user_tokens, user_reqs
+    except Exception:
+        return 0, 0, 0, 0
 
 def reset_today_tokens():
     today_str = datetime.date.today().isoformat()
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("DELETE FROM token_logs WHERE log_date = ?", (today_str,))
-    conn.commit()
-    conn.close()
+    sb = get_supabase()
+    sb.table("token_logs").delete().eq("log_date", today_str).execute()
 
 def save_questions(owner_username, file_hash, file_name, items):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("DELETE FROM questions WHERE owner_username = ? AND file_hash = ?", (owner_username, file_hash))
-    for item in items:
-        c.execute("""
-            INSERT INTO questions (owner_username, file_hash, file_name, chapter, question_number, question_text, solution_steps, final_answer)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            owner_username, file_hash, file_name,
-            item["chapter"], item["question_number"],
-            item["question_text"], item["solution_steps"], item["final_answer"]
-        ))
-    conn.commit()
-    conn.close()
+    sb = get_supabase()
+    sb.table("questions").delete().eq("owner_username", owner_username).eq("file_hash", file_hash).execute()
+    records = [
+        {
+            "owner_username": owner_username,
+            "file_hash": file_hash,
+            "file_name": file_name,
+            "chapter": item["chapter"],
+            "question_number": item["question_number"],
+            "question_text": item["question_text"],
+            "solution_steps": item["solution_steps"],
+            "final_answer": item["final_answer"]
+        }
+        for item in items
+    ]
+    if records:
+        sb.table("questions").insert(records).execute()
 
 def delete_file_questions(owner_username, file_name):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("DELETE FROM questions WHERE owner_username = ? AND file_name = ?", (owner_username, file_name))
-    conn.commit()
-    conn.close()
+    sb = get_supabase()
+    sb.table("questions").delete().eq("owner_username", owner_username).eq("file_name", file_name).execute()
 
 def load_questions_for_user(username: str, is_admin: bool):
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    c = conn.cursor()
-    if is_admin:
-        c.execute("SELECT * FROM questions ORDER BY owner_username, chapter, file_name, id")
-    else:
-        c.execute("SELECT * FROM questions WHERE owner_username = ? ORDER BY chapter, file_name, id", (username,))
-    rows = [dict(r) for r in c.fetchall()]
-    conn.close()
-    return rows
-
-init_db()
+    try:
+        sb = get_supabase()
+        query = sb.table("questions").select("*")
+        if not is_admin:
+            query = query.eq("owner_username", username)
+        res = query.order("id").execute()
+        return res.data or []
+    except Exception as e:
+        st.error(f"เชื่อมต่อฐานข้อมูล Supabase ไม่สำเร็จ (กรุณาเช็ก SUPABASE_URL และ SUPABASE_KEY ใน Secrets): {e}")
+        return []
 
 # --- ดาวน์โหลดไฟล์เดี่ยวจากลิงก์ Google Drive ---
 def download_public_drive_file(drive_url: str):
@@ -302,7 +277,6 @@ def crop_figure_from_pdf(pdf_bytes: bytes, page_number: int, box_2d: list[int]) 
         rect = page.rect
         ymin, xmin, ymax, xmax = box_2d
 
-        # เผื่อขอบเล็กน้อย 1% ไม่ให้ตัดชิดเส้นเกินไป
         ymin = max(0, ymin - 10)
         xmin = max(0, xmin - 10)
         ymax = min(1000, ymax + 10)
@@ -318,7 +292,6 @@ def crop_figure_from_pdf(pdf_bytes: bytes, page_number: int, box_2d: list[int]) 
             (xmax / 1000.0) * rect.width,
             (ymax / 1000.0) * rect.height
         )
-        # เรนเดอร์ที่ความละเอียดสูง (2.5x ~ 180-200 DPI)
         pix = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), clip=clip_rect, alpha=False)
         img_bytes = pix.tobytes("png")
         doc.close()
@@ -449,7 +422,6 @@ def summarize_file_with_gemini_stream(file_bytes: bytes, file_name: str, custom_
 
         summary_obj = json.loads("".join(chunks_text))
 
-        # ตัดรูปจริงจากไฟล์ PDF ต้นฉบับแนบเข้าไปในแต่ละ section
         if is_pdf_source:
             for sec in summary_obj.get("sections", []):
                 fig = sec.get("figure")
@@ -478,15 +450,13 @@ def find_thai_font():
     return None
 
 def clean_text_for_pdf(txt: str) -> str:
-    # ล้างเครื่องหมาย $ หรือสัญลักษณ์แปลกๆ ที่อาจหลุดมา
     txt = txt.replace("$", "").replace("**", "")
-    # ป้องกันไม่ให้วงเล็บภาษาอังกฤษยาวๆ ถูกตัดคำกลางคำแบบน่าเกลียด
     return re.sub(r"\s+", " ", txt).strip()
 
 def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> bytes:
     font_path = find_thai_font()
     if is_slide:
-        pdf = FPDF(orientation="L", unit="mm", format=(190, 338))  # 16:9 Widescreen
+        pdf = FPDF(orientation="L", unit="mm", format=(190, 338))
         pdf.set_auto_page_break(auto=False)
     else:
         pdf = FPDF(orientation="P", unit="mm", format="A4")
@@ -506,7 +476,6 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
     # --- หน้าปก (Cover Page) ---
     pdf.add_page()
     if is_slide:
-        # พื้นหลังสีกรมท่าเข้ม + แถบตกแต่งด้านซ้ายสีฟ้าสว่าง
         pdf.set_fill_color(18, 38, 68)
         pdf.rect(0, 0, 338, 190, style="F")
         pdf.set_fill_color(56, 139, 253)
@@ -547,7 +516,6 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
     total_slides = len(sections)
 
     for idx, sec in enumerate(sections, start=1):
-        # ลบคำนำหน้าซ้ำซ้อนถ้า AI เผลอใส่มา
         raw_title = clean_text_for_pdf(sec.get("title", ""))
         clean_title = re.sub(r"^(สไลด์\s*\d+\s*[:\-\.]?\s*|\d+[\.\)]\s*)", "", raw_title)
         bullets = [clean_text_for_pdf(b) for b in sec.get("bullets", []) if b.strip()]
@@ -557,17 +525,14 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
 
         if is_slide:
             pdf.add_page()
-            # พื้นหลังสไลด์สีเทาอ่อนสบายตา
             pdf.set_fill_color(246, 248, 252)
             pdf.rect(0, 0, 338, 190, style="F")
 
-            # แถบหัวสไลด์ด้านบน
             pdf.set_fill_color(18, 38, 68)
             pdf.rect(0, 0, 338, 24, style="F")
             pdf.set_fill_color(56, 139, 253)
             pdf.rect(0, 24, 338, 1.5, style="F")
 
-            # ป้ายเลขหน้าสไลด์มุมขวาบน
             pdf.set_xy(16, 5)
             pdf.set_text_color(255, 255, 255)
             pdf.set_font(font_family, "B", 17)
@@ -577,11 +542,7 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
             pdf.set_text_color(180, 210, 250)
             pdf.cell(25, 14, f"{idx} / {total_slides}", align="R")
 
-            has_image = bool(img_bytes)
-
-            if has_image:
-                # --- LAYOUT แบบ 2 คอลัมน์ (ซ้าย: การ์ดเนื้อหา 175mm, ขวา: การ์ดรูปภาพ 130mm) ---
-                # การ์ดฝั่งซ้าย
+            if img_bytes:
                 pdf.set_fill_color(255, 255, 255)
                 pdf.set_draw_color(220, 226, 236)
                 pdf.rect(14, 32, 176, 144, style="FD")
@@ -604,12 +565,10 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
                     pdf.set_font(font_family, "B", 12)
                     pdf.multi_cell(164, 7, f"💡 {note_prefix} {note_txt}", fill=True)
 
-                # การ์ดฝั่งขวา (แสดงรูปภาพจริงจาก PDF)
                 pdf.set_fill_color(255, 255, 255)
                 pdf.rect(196, 32, 128, 144, style="FD")
                 try:
                     img_stream = io.BytesIO(img_bytes)
-                    # วางรูปให้กึ่งกลางการ์ดฝั่งขวา โดยรักษาสัดส่วนภาพอัตโนมัติ
                     pdf.image(img_stream, x=201, y=37, w=118, h=118, keep_aspect_ratio=True)
                     if fig_caption:
                         pdf.set_xy(200, 159)
@@ -619,7 +578,6 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
                 except Exception:
                     pass
             else:
-                # --- LAYOUT แบบเต็มหน้า (กรณีสไลด์นั้นไม่มีรูปภาพ) ---
                 pdf.set_fill_color(255, 255, 255)
                 pdf.set_draw_color(220, 226, 236)
                 pdf.rect(16, 32, 306, 144, style="FD")
@@ -642,14 +600,12 @@ def build_pdf_bytes(summary_data: dict, is_slide: bool, summary_lang: str) -> by
                     pdf.set_font(font_family, "B", 13)
                     pdf.multi_cell(290, 8, f"💡 {note_prefix} {note_txt}", fill=True)
 
-            # Footer ด้านล่างสไลด์
             pdf.set_xy(16, 180)
             pdf.set_font(font_family, "", 9.5)
             pdf.set_text_color(130, 140, 155)
             pdf.cell(0, 6, doc_title[:95])
 
         else:
-            # --- รูปแบบเอกสาร A4 แนวตั้ง ---
             pdf.ln(4)
             pdf.set_text_color(18, 38, 68)
             pdf.set_font(font_family, "B", 14.5)
@@ -926,17 +882,23 @@ with tab_exam:
             uploaded_backup = st.file_uploader("⬆️ กู้คืนจากไฟล์ .json", type=["json"], key="restore_json")
             if uploaded_backup:
                 restored = json.loads(uploaded_backup.read().decode("utf-8"))
-                conn = sqlite3.connect(DB_FILE)
-                c = conn.cursor()
+                sb = get_supabase()
+                records_to_restore = []
                 for r in restored:
                     target_owner = r.get("owner_username", CURRENT_USER) if IS_ADMIN else CURRENT_USER
-                    c.execute("""
-                        INSERT INTO questions (owner_username, file_hash, file_name, chapter, question_number, question_text, solution_steps, final_answer)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (target_owner, r.get("file_hash", ""), r["file_name"], r["chapter"], r["question_number"], r["question_text"], r["solution_steps"], r["final_answer"]))
-                conn.commit()
-                conn.close()
-                st.success("กู้คืนสำเร็จ!")
+                    records_to_restore.append({
+                        "owner_username": target_owner,
+                        "file_hash": r.get("file_hash", ""),
+                        "file_name": r["file_name"],
+                        "chapter": r["chapter"],
+                        "question_number": r["question_number"],
+                        "question_text": r["question_text"],
+                        "solution_steps": r["solution_steps"],
+                        "final_answer": r["final_answer"]
+                    })
+                if records_to_restore:
+                    sb.table("questions").insert(records_to_restore).execute()
+                st.success("กู้คืนลงฐานข้อมูล Supabase สำเร็จ!")
                 st.rerun()
         with c_del:
             if questions:
