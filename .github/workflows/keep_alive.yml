@@ -2,14 +2,44 @@ name: Keep Streamlit App Awake
 
 on:
   schedule:
-    # รันทุกๆ 6 ชั่วโมง (00:00, 06:00, 12:00, 18:00 UTC)
+    # รันอัตโนมัติทุกๆ 6 ชั่วโมง
     - cron: '0 */6 * * *'
-  workflow_dispatch: # กดสั่งรันทดสอบเองได้
+  workflow_dispatch:
 
 jobs:
-  ping:
+  wake-up:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Streamlit App
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright
         run: |
-          curl -s -L -A "Mozilla/5.0" "https://exam-ai-web-4zbhkfubdbehltfeh7zddh.streamlit.app/" > /dev/null
+          pip install playwright
+          playwright install chromium
+
+      - name: Open App and Wake Up if Sleeping
+        run: |
+          python -c '
+          from playwright.sync_api import sync_playwright
+
+          url = "https://exam-ai-web-4zbhkfubdbehltfeh7zddh.streamlit.app/"
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              page.goto(url, wait_until="networkidle", timeout=60000)
+              page.wait_for_timeout(5000)
+
+              # เช็กว่ามีปุ่มปลุกเว็บ (Yes, get this app back up!) หรือไม่
+              wake_btn = page.get_by_text("Yes, get this app back up!")
+              if wake_btn.is_visible():
+                  print("App is sleeping. Clicking wake-up button...")
+                  wake_btn.click()
+                  page.wait_for_timeout(20000)
+              else:
+                  print("App is already awake!")
+
+              browser.close()
+          '
